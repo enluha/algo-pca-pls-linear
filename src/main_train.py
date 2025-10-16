@@ -1,0 +1,276 @@
+"""
+MVP - Training entrypoint: build features, prepare targets, fit scaler+reducer+model per
+walk-forward split, and persist artifacts.
+
+Key points:
+- Supports reducer: PLS (supervised) or PCA (IncrementalPCA).
+- Supports model: ElasticNet (regression) or Logistic (classification).
+- Fits on TRAIN window only (no leakage).
+- Saves each fold's pipeline into evaluation/artifacts/pipe_fold_{i}.pkl
+- Respects BLAS threads set by CLI (see src/cli.py).
+
+NON MVP areas marked in comments (e.g., hyperparam search, multiprocessing).
+"""
+
+from __future__ import annotations
+
+import glob
+from pathlib import Path
+from typing import Any, Dict, Tuple
+
+import numpy as np
+import pandas as pd
+
+from .utils.io_utils import load_yaml
+from .utils.logging_utils import get_logger
+from .utils.parallel import run_parallel
+from .utils.seed import fix_seeds
+
+from .data.loaders import load_all
+from .data.preprocessing import clean_and_resample
+from .features.engineering import assemble_features
+from .labels.targets import k_ahead_log_return
+
+from .cv.walk_forward import walk_forward_splits
+
+
+# --------------------------- helpers ---------------------------
+
+def _load_config_with_includes(config_path: str | Path) -> Dict[str, Any]:
+    """
+    MVP - Load top-level YAML and merge includes if present.
+
+    The root YAML may contain:
+        include:
+          - data.yaml
+          - model.yaml
+          - cv.yaml
+          - costs.yaml
+          - runtime.yaml
+
+    Returns a single dict: {"data":..., "model":..., "cv":..., "costs":..., "runtime":...}
+    """
+    import os
+    cfg = load_yaml(config_path)
+    base_dir = Path(config_path).parent
+
+    def deep_merge(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(a)
+        for k, v in b.items():
+            if k in out and isinstance(out[k], dict) and isinstance(v, dict):
+                out[k] = deep_merge(out[k], v)
+            else:
+                out[k] = v
+        return out
+
+    if isinstance(cfg, dict) and "include" in cfg:
+        merged: Dict[str, Any] = {}
+        for rel in cfg["include"]:
+            inc_path = base_dir / rel
+            part = load_yaml(inc_path)
+            # filename (e.g., data.yaml) becomes a top-level key by its stem
+            key = Path(rel).stem
+            merged[key] = part
+        return merged
+
+    # Already a merged dict (single-file config); keep as-is
+    return cfg
+
+
+def _prepare_xy(
+    X_df: pd.DataFrame,
+    y: pd.Series,
+    index_slice,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    MVP - Align features and target on a window and drop NaNs (tz-robust).
+    """
+    idx = pd.DatetimeIndex(index_slice)
+    if X_df.index.tz is not None and idx.tz is None:
+        idx = idx.tz_localize(X_df.index.tz)
+    elif X_df.index.tz is not None and idx.tz is not None and str(idx.tz) != str(X_df.index.tz):
+        idx = idx.tz_convert(X_df.index.tz)
+
+    Xw = X_df.reindex(idx)
+    yw = y.reindex(idx)
+
+    mask = ~(Xw.isna().any(axis=1) | yw.isna())
+    Xw = Xw.loc[mask]
+    yw = yw.loc[mask]
+
+    return Xw.to_numpy(dtype=np.float64), yw.to_numpy()
+
+
+def _train_one_fold(task: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    MVP - Train a single walk-forward fold and persist artifacts.
+
+    Parameters
+    ----------
+    task : dict
+        Serialized payload containing numpy arrays and configuration.
+
+    Returns
+    -------
+    dict
+        Metadata describing saved artifact paths.
+    """
+    from pathlib import Path
+
+    import numpy as np
+
+    from .models.classifiers import LogisticClassifier
+    from .models.pipeline import ForecastPipeline
+    from .models.regressors import ElasticNetRegressor
+    from .transforms.reduce import RollingIncrementalPCA, RollingPLS
+    from .transforms.scaling import RollingStandardScaler
+    from .utils.io_utils import cache_pickle, save_json
+
+    fold_id = task["fold_id"]
+    X_tr = np.asarray(task["X_tr"])
+    y_tr = np.asarray(task["y_tr"])
+
+    reducer_name = task["reducer"]
+    n_components = task["n_components"]
+    model_task = task["model_task"]
+    model_cfg = task["model_cfg"]
+
+    scaler = RollingStandardScaler()
+    if reducer_name == "pls":
+        reducer = RollingPLS(n_components)
+    else:
+        reducer = RollingIncrementalPCA(n_components)
+
+    if model_task == "regression":
+        el = model_cfg.get("elasticnet", {})
+        model = ElasticNetRegressor(
+            alpha=el.get("alpha", 0.001),
+            l1_ratio=el.get("l1_ratio", 0.1),
+            max_iter=el.get("max_iter", 1000),
+        )
+    else:
+        lg = model_cfg.get("logistic", {})
+        model = LogisticClassifier(
+            C=lg.get("C", 1.0),
+            penalty=lg.get("penalty", "l2"),
+            max_iter=lg.get("max_iter", 1000),
+        )
+
+    pipeline = ForecastPipeline(scaler, reducer, model).fit(X_tr, y_tr)
+
+    outdir = Path("evaluation/artifacts")
+    outdir.mkdir(parents=True, exist_ok=True)
+    pipe_path = outdir / f"pipe_fold_{fold_id}.pkl"
+    meta_path = outdir / f"meta_fold_{fold_id}.json"
+
+    cache_pickle(pipeline, pipe_path)
+    save_json(task["meta"], meta_path)
+
+    return {
+        "fold_id": fold_id,
+        "pipe": pipe_path.as_posix(),
+        "meta": meta_path.as_posix(),
+    }
+
+
+# --------------------------- main ---------------------------
+
+def main(args) -> None:
+    """
+    MVP - Parallel training harness for walk-forward folds.
+    """
+    log = get_logger("main_train", level=str(getattr(args, "log_level", "INFO")).upper())
+    cfg = _load_config_with_includes(args.config)
+
+    runtime = cfg.get("runtime", {})
+    data_cfg = cfg.get("data", {})
+    model_cfg = cfg.get("model", {})
+    cv_cfg = cfg.get("cv", {})
+
+    seed = int(runtime.get("seed", 42))
+    fix_seeds(seed)
+
+    n_workers = int(getattr(args, "n_workers", runtime.get("n_workers", 1)))
+    log.info(f"MVP - Using seed={seed}, n_workers={n_workers}")
+
+    df = load_all(
+        symbol=data_cfg.get("symbol"),
+        bar=data_cfg.get("bar"),
+        start=data_cfg.get("start"),
+        end=data_cfg.get("end"),
+        cache=data_cfg.get("cache"),
+        na_policy=data_cfg.get("na_policy"),
+        source=data_cfg.get("source", "csv"),
+        csv_path=data_cfg.get("csv_path"),
+    )
+    df = clean_and_resample(df, data_cfg.get("bar"), data_cfg.get("na_policy", "ffill"))
+    log.info(
+        "MVP - Loaded & cleaned data: %s .. %s rows=%d",
+        df.index.min(),
+        df.index.max(),
+        len(df),
+    )
+
+    X_df = assemble_features(df)
+    y_reg = k_ahead_log_return(df["close"], int(model_cfg.get("horizon", 6)))
+
+    task_name = model_cfg.get("task", "regression").lower()
+    y_series = (y_reg > 0).astype("int") if task_name == "classification" else y_reg
+
+    aligned = pd.concat([X_df, y_series.rename("y")], axis=1).dropna()
+    X_df = aligned[X_df.columns]
+    y_series = aligned["y"]
+    log.info("MVP - After NA drop: X shape=%s, y len=%d", X_df.shape, len(y_series))
+
+    splits = walk_forward_splits(
+        X_df.index,
+        train=cv_cfg.get("train", "365d"),
+        valid=cv_cfg.get("valid", "90d"),
+        test=cv_cfg.get("test", "30d"),
+        step=cv_cfg.get("step", "30d"),
+        embargo=cv_cfg.get("embargo", "0d"),
+    )
+    if not splits:
+        raise RuntimeError("MVP - No walk-forward splits generated; adjust cv.yaml or data window.")
+
+    tasks: list[Dict[str, Any]] = []
+    for fold_id, (tr_idx, va_idx, te_idx) in enumerate(splits):
+        X_tr, y_tr = _prepare_xy(X_df, y_series, tr_idx)
+        if len(X_tr) == 0:
+            log.warning("MVP - Empty TRAIN for fold %s; skipping", fold_id)
+            continue
+
+        meta = {
+            "fold_id": fold_id,
+            "train_start": str(pd.Timestamp(tr_idx.min())),
+            "train_end": str(pd.Timestamp(tr_idx.max())),
+            "valid_start": str(pd.Timestamp(va_idx.min())) if len(va_idx) else None,
+            "valid_end": str(pd.Timestamp(va_idx.max())) if len(va_idx) else None,
+            "test_start": str(pd.Timestamp(te_idx.min())) if len(te_idx) else None,
+            "test_end": str(pd.Timestamp(te_idx.max())) if len(te_idx) else None,
+            "X_tr_shape": list(X_tr.shape),
+            "task": task_name,
+            "reducer": model_cfg.get("reducer", "pls"),
+            "n_components": int(model_cfg.get("n_components", 6)),
+            "horizon": int(model_cfg.get("horizon", 6)),
+            "seed": seed,
+        }
+
+        tasks.append(
+            {
+                "fold_id": fold_id,
+                "X_tr": X_tr,
+                "y_tr": y_tr,
+                "reducer": model_cfg.get("reducer", "pls"),
+                "n_components": int(model_cfg.get("n_components", 6)),
+                "model_task": task_name,
+                "model_cfg": model_cfg,
+                "meta": meta,
+            }
+        )
+
+    if not tasks:
+        raise RuntimeError("MVP - No trainable folds assembled.")
+
+    results = run_parallel(tasks, n_workers=n_workers, func=_train_one_fold)
+    log.info("MVP - Trained %d folds (n_workers=%d)", len(results), n_workers)

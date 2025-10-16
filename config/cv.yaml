@@ -1,0 +1,5 @@
+train: "330d"          # MVP: rolling training window
+valid: "60d"           # MVP
+test:  "30d"           # MVP
+step:  "30d"           # MVP
+embargo: "3d"          # MVP

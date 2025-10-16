@@ -1,0 +1,14 @@
+task: classification
+reducer: pls
+n_components: 6
+horizon: 6
+vol_span: 20
+trend_ma_span: 48
+hysteresis_gap_grid: [5, 10]
+entry_pct_grid: [70, 75, 80, 85, 90, 95]
+elasticnet:
+  alpha: 0.001
+  l1_ratio: 0.1
+logistic:
+  C: 1.0
+  penalty: l2
