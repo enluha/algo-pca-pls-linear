@@ -1,14 +1,32 @@
-task: classification
+task: classification             # keep Logistic by default
 reducer: pls
 n_components: 6
-horizon: 6
+
+horizon: 24                      # ↑ SNR (was 6)
+
 vol_span: 20
-trend_ma_span: 48
-hysteresis_gap_grid: [5, 10]
-entry_pct_grid: [70, 75, 80, 85, 90, 95]
+trend_ma_span: 96                # stronger trend gate
+entry_pct_grid: [90, 92, 95, 97, 99]
+hysteresis_gap_grid: [10, 15, 20]
+score_ema_span: 6                # smooth calibrated score before thresholding
+min_hold_bars: 6                 # must hold ≥ N bars after an entry
+cooldown_bars: 3                 # wait N bars after exit before re-entry
+
 elasticnet:
   alpha: 0.001
   l1_ratio: 0.1
+
 logistic:
   C: 1.0
   penalty: l2
+  class_weight: balanced         # rebalance classes
+
+hgb_classifier:
+  learning_rate: 0.05            # optional gradient boosting head
+  max_depth: 6
+  max_leaf_nodes: 31
+  l2_regularization: 0.5
+
+labeling:
+  mode: direction                # direction | vol_threshold
+  vol_k_sigma: 0.5               # used if mode == vol_threshold

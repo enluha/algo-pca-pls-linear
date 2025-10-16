@@ -34,7 +34,7 @@ from .utils.symbols import parse_symbol
 from .data.loaders import load_all
 from .data.preprocessing import clean_and_resample
 from .features.engineering import assemble_features
-from .labels.targets import k_ahead_log_return
+from .labels.targets import k_ahead_log_return, make_labels
 
 from .backtest.position_sizing import vol_targeted_size
 from .backtest.simulator import simulate_path
@@ -171,6 +171,11 @@ def _generate_positions_with_hysteresis(
     min_hold: int = 0,
     cooldown: int = 0,
 ) -> np.ndarray:
+    """
+    Hysteresis + operational constraints:
+      - min_hold: minimum bars to remain in a position after entry.
+      - cooldown: bars to wait after flatting before a new entry.
+    """
     pos, hold, cd = 0, 0, 0
     out = np.zeros_like(scores, dtype=int)
 
@@ -444,15 +449,26 @@ def _eval_one_fold(task: dict) -> dict:
     scores_va = _score_series(_pipe_predict(pipe, X_va))
     scores_te = _score_series(_pipe_predict(pipe, X_te))
 
-    if task.get("task_type", "regression") == "classification":
+    task_kind = str(task.get("task_type", "regression")).lower()
+    if task_kind in {"classification", "hgb_classifier"}:
         calibrate = _make_platt_calibrator(scores_va, y_va)
         scores_va = calibrate(scores_va)
         scores_te = calibrate(scores_te)
 
-    span = int(task.get("score_ema_span", 1))
-    if span > 1:
-        scores_va = pd.Series(scores_va, index=idx_va).ewm(span=span, adjust=False).mean().to_numpy()
-        scores_te = pd.Series(scores_te, index=idx_te).ewm(span=span, adjust=False).mean().to_numpy()
+    score_span = int(task.get("score_ema_span", 1))
+    if score_span > 1:
+        scores_va = (
+            pd.Series(scores_va, index=idx_va)
+            .ewm(span=score_span, adjust=False)
+            .mean()
+            .to_numpy()
+        )
+        scores_te = (
+            pd.Series(scores_te, index=idx_te)
+            .ewm(span=score_span, adjust=False)
+            .mean()
+            .to_numpy()
+        )
 
     hi_in, hi_out, lo_in, lo_out, diag = _select_thresholds_hysteresis_trend(
         scores_val=scores_va,
@@ -550,8 +566,8 @@ def main(args) -> None:
     score_ema_span = int(model_cfg.get("score_ema_span", 6))
     entry_pct_grid = list(map(int, model_cfg.get("entry_pct_grid", [90, 92, 95, 97, 99])))
     gap_grid = list(map(int, model_cfg.get("hysteresis_gap_grid", [10, 15, 20])))
-    min_hold = int(model_cfg.get("min_hold_bars", 6))
-    cooldown = int(model_cfg.get("cooldown_bars", 3))
+    min_hold = int(model_cfg.get("min_hold_bars", 0))
+    cooldown = int(model_cfg.get("cooldown_bars", 0))
     n_workers = int(args.n_workers or runtime_cfg.get("n_workers", 1))
 
     df = load_all(
@@ -567,9 +583,22 @@ def main(args) -> None:
     df = clean_and_resample(df, data_cfg.get("bar"), data_cfg.get("na_policy", "ffill"))
     X_df = assemble_features(df)
     y_reg = k_ahead_log_return(df["close"], horizon)
-    y_series = (y_reg > 0.0).astype("int") if task_type == "classification" else y_reg
 
-    aligned = pd.concat([X_df, y_series.rename("y")], axis=1).dropna()
+    labeling_cfg = model_cfg.get("labeling", {})
+    lab_mode = labeling_cfg.get("mode", "direction")
+    vol_k_sigma = float(labeling_cfg.get("vol_k_sigma", 0.5))
+
+    if task_type in {"classification", "hgb_classifier"}:
+        y_labeled = make_labels(
+            y_reg,
+            vol_span=vol_span,
+            mode=lab_mode,
+            vol_k_sigma=vol_k_sigma,
+        )
+    else:
+        y_labeled = y_reg
+
+    aligned = pd.concat([X_df, y_labeled.rename("y")], axis=1).dropna()
     X_df = aligned[X_df.columns]
     y_series = aligned["y"]
 
@@ -785,6 +814,8 @@ def main(args) -> None:
         f"    Horizon [bars ahead]: {horizon}",
         f"    Reducer: {reducer_name}",
         f"    Model: {model_desc}",
+        f"    Label mode: {lab_mode}",
+        f"    Label vol_k_sigma: {vol_k_sigma}",
         f"    Entry percentiles: {entry_pct_grid}",
         f"    Hysteresis gap grid: {gap_grid}",
         f"    Volatility EWMA span: {vol_span}",

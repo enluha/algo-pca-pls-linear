@@ -51,3 +51,65 @@ def ewma_vol(returns: pd.Series, span: int) -> pd.Series:
         Series of EWMA volatility values.
     """
     return returns.ewm(span=span, adjust=False).std()
+
+
+def ema(s: pd.Series, span: int) -> pd.Series:
+    """Exponential moving average with numeric stability."""
+    return s.ewm(span=span, adjust=False).mean()
+
+
+def sma(s: pd.Series, window: int, min_periods: int | None = None) -> pd.Series:
+    """Simple moving average helper."""
+    return s.rolling(window, min_periods=min_periods or window).mean()
+
+
+def ma_slope(s: pd.Series, window: int) -> pd.Series:
+    """Normalized slope of the moving average (momentum proxy)."""
+    m = sma(s, window)
+    return m.diff() / (s.shift(1).abs() + 1e-12)
+
+
+def macd_like(close: pd.Series, fast: int = 12, slow: int = 26) -> pd.Series:
+    """MACD-style difference between fast and slow EMAs."""
+    return ema(close, fast) - ema(close, slow)
+
+
+def atr(high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14) -> pd.Series:
+    """Average True Range for range expansion."""
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [(high - low), (high - prev_close).abs(), (low - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    return tr.rolling(window, min_periods=window).mean()
+
+
+def parkinson_rv(high: pd.Series, low: pd.Series, window: int = 20) -> pd.Series:
+    """Parkinson range-based volatility estimate."""
+    rs = (np.log(high / low)) ** 2
+    return (rs.rolling(window, min_periods=window).mean() / (4 * np.log(2))).pow(0.5)
+
+
+def donchian_distance(close: pd.Series, window: int = 20) -> pd.Series:
+    """Normalized position of close within Donchian channel."""
+    hh = close.rolling(window, min_periods=window).max()
+    ll = close.rolling(window, min_periods=window).min()
+    rng = (hh - ll).replace(0, np.nan)
+    return (close - ll) / rng
+
+
+def cyclical_time_features(idx: pd.DatetimeIndex) -> pd.DataFrame:
+    """Encode hour-of-day / day-of-week cyclically (sin/cos)."""
+    hod = idx.hour.to_numpy()
+    dow = idx.dayofweek.to_numpy()
+    phi_h = 2 * np.pi * hod / 24.0
+    phi_d = 2 * np.pi * dow / 7.0
+    return pd.DataFrame(
+        {
+            "hod_sin": np.sin(phi_h),
+            "hod_cos": np.cos(phi_h),
+            "dow_sin": np.sin(phi_d),
+            "dow_cos": np.cos(phi_d),
+        },
+        index=idx,
+    )

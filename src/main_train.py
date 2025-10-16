@@ -29,7 +29,7 @@ from .utils.seed import fix_seeds
 from .data.loaders import load_all
 from .data.preprocessing import clean_and_resample
 from .features.engineering import assemble_features
-from .labels.targets import k_ahead_log_return
+from .labels.targets import k_ahead_log_return, make_labels
 
 from .cv.walk_forward import walk_forward_splits
 
@@ -148,12 +148,26 @@ def _train_one_fold(task: Dict[str, Any]) -> Dict[str, Any]:
             l1_ratio=el.get("l1_ratio", 0.1),
             max_iter=el.get("max_iter", 1000),
         )
-    else:
+    elif model_task == "classification":
         lg = model_cfg.get("logistic", {})
         model = LogisticClassifier(
             C=lg.get("C", 1.0),
             penalty=lg.get("penalty", "l2"),
             max_iter=lg.get("max_iter", 1000),
+            class_weight=lg.get("class_weight"),
+        )
+    elif model_task == "hgb_classifier":
+        from .models.gbm import HGBClassifier
+
+        model = HGBClassifier(**model_cfg.get("hgb_classifier", {}))
+    elif model_task == "hgb_regressor":
+        from .models.gbm import HGBRegressor
+
+        model = HGBRegressor(**model_cfg.get("hgb_regressor", {}))
+    else:
+        raise ValueError(
+            "MVP - model.task must be one of: 'regression', 'classification', "
+            "'hgb_classifier', 'hgb_regressor'"
         )
 
     pipeline = ForecastPipeline(scaler, reducer, model).fit(X_tr, y_tr)
@@ -212,15 +226,35 @@ def main(args) -> None:
     )
 
     X_df = assemble_features(df)
-    y_reg = k_ahead_log_return(df["close"], int(model_cfg.get("horizon", 6)))
+    horizon = int(model_cfg.get("horizon", 6))
+    y_reg = k_ahead_log_return(df["close"], horizon)
 
     task_name = model_cfg.get("task", "regression").lower()
-    y_series = (y_reg > 0).astype("int") if task_name == "classification" else y_reg
+    labeling_cfg = model_cfg.get("labeling", {})
+    lab_mode = labeling_cfg.get("mode", "direction")
+    vol_k_sigma = float(labeling_cfg.get("vol_k_sigma", 0.5))
+    vol_span = int(model_cfg.get("vol_span", 20))
 
-    aligned = pd.concat([X_df, y_series.rename("y")], axis=1).dropna()
+    if task_name in {"classification", "hgb_classifier"}:
+        y_raw = make_labels(
+            y_reg,
+            vol_span=vol_span,
+            mode=lab_mode,
+            vol_k_sigma=vol_k_sigma,
+        )
+    else:
+        y_raw = y_reg
+
+    aligned = pd.concat([X_df, y_raw.rename("y")], axis=1).dropna()
     X_df = aligned[X_df.columns]
     y_series = aligned["y"]
-    log.info("MVP - After NA drop: X shape=%s, y len=%d", X_df.shape, len(y_series))
+    log.info(
+        "MVP - After NA drop: X shape=%s, y len=%d (task=%s, label_mode=%s)",
+        X_df.shape,
+        len(y_series),
+        task_name,
+        lab_mode,
+    )
 
     splits = walk_forward_splits(
         X_df.index,
@@ -252,7 +286,7 @@ def main(args) -> None:
             "task": task_name,
             "reducer": model_cfg.get("reducer", "pls"),
             "n_components": int(model_cfg.get("n_components", 6)),
-            "horizon": int(model_cfg.get("horizon", 6)),
+            "horizon": horizon,
             "seed": seed,
         }
 
